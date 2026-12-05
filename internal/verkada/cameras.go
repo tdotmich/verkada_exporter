@@ -2,30 +2,47 @@ package verkada
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"strings"
 )
 
 // Camera is one camera from GET /cameras/v1/devices.
 type Camera struct {
-	CameraID              string   `json:"camera_id"`
-	Name                  string   `json:"name"`
-	Site                  string   `json:"site"`
-	SiteID                string   `json:"site_id"`
-	Model                 string   `json:"model"`
-	Serial                string   `json:"serial"`
-	Status                string   `json:"status"`
-	Firmware              string   `json:"firmware"`
-	LastOnline            int64    `json:"last_online"`
-	DeviceRetentionDays   float64  `json:"device_retention"`
-	CloudRetentionDays    *float64 `json:"cloud_retention"`
-	PeopleHistoryEnabled  bool     `json:"people_history_enabled"`
-	VehicleHistoryEnabled bool     `json:"vehicle_history_enabled"`
+	CameraID              string          `json:"camera_id"`
+	Name                  string          `json:"name"`
+	Site                  string          `json:"site"`
+	SiteID                string          `json:"site_id"`
+	Model                 string          `json:"model"`
+	Serial                string          `json:"serial"`
+	Status                string          `json:"status"`
+	Firmware              string          `json:"firmware"`
+	LastOnlineRaw         json.RawMessage `json:"last_online"`
+	DeviceRetentionRaw    json.RawMessage `json:"device_retention"`
+	CloudRetentionRaw     json.RawMessage `json:"cloud_retention"`
+	PeopleHistoryEnabled  bool            `json:"people_history_enabled"`
+	VehicleHistoryEnabled bool            `json:"vehicle_history_enabled"`
 }
 
 // IsOnline is true when Verkada shows the camera as "Live".
 func (camera Camera) IsOnline() bool {
-	return camera.Status == "Live"
+	return strings.EqualFold(camera.Status, "Live")
+}
+
+// LastOnline returns the Unix time in seconds when the camera was last online.
+func (camera Camera) LastOnline() (float64, bool) {
+	return parseTimestamp(camera.LastOnlineRaw)
+}
+
+// DeviceRetentionDays returns the local device retention in days, if numeric.
+func (camera Camera) DeviceRetentionDays() (float64, bool) {
+	return parseNumber(camera.DeviceRetentionRaw)
+}
+
+// CloudRetentionDays returns the cloud retention in days, if configured and numeric.
+func (camera Camera) CloudRetentionDays() (float64, bool) {
+	return parseNumber(camera.CloudRetentionRaw)
 }
 
 type devicesResponse struct {

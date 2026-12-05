@@ -30,7 +30,6 @@ func newSensorServer(t *testing.T, sensorData string) *httptest.Server {
 }
 
 func TestGetLatestSensorReading(t *testing.T) {
-	// The rows are not in time order, and the newest row has a null and an unknown field.
 	server := newSensorServer(t, `{
 		"device_id": "sensor-1",
 		"device_name": "Server Room",
@@ -82,6 +81,59 @@ func TestGetLatestSensorReadingNoData(t *testing.T) {
 	}
 }
 
+func TestListSensorsV2PaginationAndInlineReadings(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/token":
+			fmt.Fprint(writer, `{"token":"token-1"}`)
+		case "/v2/environment/sensors":
+			if request.URL.Query().Get("cursor") == "" {
+				fmt.Fprint(writer, `{
+					"items": [{
+						"device_id": "s-1",
+						"name": "Server Room",
+						"site_name": "HQ",
+						"model": "SV25",
+						"serial_number": "SN-1",
+						"online": true,
+						"readings": {"temperature": 21.4, "humidity": 42}
+					}],
+					"cursor": "c2"
+				}`)
+				return
+			}
+			fmt.Fprint(writer, `{
+				"data": [{
+					"device_id": "s-2",
+					"name": "Lobby",
+					"site": "HQ",
+					"model": "SV23",
+					"serial": "SN-2",
+					"online_status": "offline"
+				}],
+				"cursor": ""
+			}`)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	sensors, err := NewClient(server.URL, "test-api-key", 5*time.Second).ListSensors(context.Background())
+	if err != nil {
+		t.Fatalf("ListSensors returned unexpected error: %v", err)
+	}
+	if len(sensors) != 2 {
+		t.Fatalf("expected 2 sensors, got %d", len(sensors))
+	}
+	if !sensors[0].Online || sensors[0].Readings["temperature"] != 21.4 {
+		t.Errorf("unexpected first sensor: %+v", sensors[0])
+	}
+	if sensors[1].Online || !sensors[1].HasState || sensors[1].Serial != "SN-2" {
+		t.Errorf("unexpected second sensor: %+v", sensors[1])
+	}
+}
+
 func TestListViewingStations(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
@@ -110,7 +162,7 @@ func TestListViewingStations(t *testing.T) {
 	}
 }
 
-func TestParseNumber(t *testing.T) {
+func TestParseNumberTimestampAndOnlineStatus(t *testing.T) {
 	testCases := map[string]float64{`20.5`: 20.5, `"1700000000"`: 1700000000, `true`: 1, `false`: 0}
 
 	for raw, expected := range testCases {
@@ -120,10 +172,29 @@ func TestParseNumber(t *testing.T) {
 		}
 	}
 
-	for _, raw := range []string{`null`, `""`, `"text"`, ``} {
-		_, ok := parseNumber([]byte(raw))
-		if ok {
-			t.Errorf("parseNumber(%s): expected no number", raw)
+	for _, raw := range []string{`null`, `""`, `"text"`, ``, `"NaN"`, `"Inf"`, `"-Inf"`} {
+		if _, ok := parseNumber([]byte(raw)); ok {
+			t.Errorf("parseNumber(%s): expected no finite number", raw)
 		}
+	}
+
+	if ts, ok := parseTimestamp([]byte(`1700000000000`)); !ok || ts != 1700000000 {
+		t.Errorf("expected ms timestamp to convert to seconds, got %v (ok=%t)", ts, ok)
+	}
+	if ts, ok := parseTimestamp([]byte(`1700000000000000`)); !ok || ts != 1700000000 {
+		t.Errorf("expected us timestamp to convert to seconds, got %v (ok=%t)", ts, ok)
+	}
+	if ts, ok := parseTimestamp([]byte(`"2026-01-01T00:00:00Z"`)); !ok || ts != 1767225600 {
+		t.Errorf("expected RFC3339 timestamp to parse, got %v (ok=%t)", ts, ok)
+	}
+
+	if online, ok := parseOnlineStatus([]byte(`"online"`)); !ok || !online {
+		t.Errorf("expected online=true, got %t (ok=%t)", online, ok)
+	}
+	if online, ok := parseOnlineStatus([]byte(`"offline"`)); !ok || online {
+		t.Errorf("expected online=false, got %t (ok=%t)", online, ok)
+	}
+	if _, ok := parseOnlineStatus([]byte(`"degraded"`)); ok {
+		t.Error("expected unknown online status to return ok=false")
 	}
 }

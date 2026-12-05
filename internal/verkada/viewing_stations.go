@@ -23,10 +23,9 @@ func (viewingStation ViewingStation) IsOnline() bool {
 	return strings.EqualFold(viewingStation.LastStatus, "online")
 }
 
-// LastSeen returns the Unix time when the viewing station was last online.
-// The docs give it as a string, so it is read with parseNumber.
+// LastSeen returns the Unix time in seconds when the viewing station was last online.
 func (viewingStation ViewingStation) LastSeen() (float64, bool) {
-	return parseNumber(viewingStation.LastSeenAt)
+	return parseTimestamp(viewingStation.LastSeenAt)
 }
 
 type viewingStationsResponse struct {

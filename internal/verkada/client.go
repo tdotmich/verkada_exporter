@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,17 +17,23 @@ const (
 	// so a token never expires in the middle of a scrape.
 	tokenLifetime = 25 * time.Minute
 
-	// Verkada returns no more than 200 cameras on each page.
+	// Verkada returns no more than 200 items on each page.
 	camerasPerPage = 200
+	itemsPerPage   = 200
 
-	// maxCameraPages stops the page loop if the API keeps returning a next page token.
+	// maxPages stops pagination loops if the API keeps returning a next page token.
 	maxCameraPages = 500
+	maxPages       = 500
+
+	defaultRateLimitWait = 2 * time.Second
+	maxRateLimitWait     = 10 * time.Second
 )
 
 type Client struct {
 	httpClient *http.Client
 	baseURL    string
 	apiKey     string
+	sleepFn    func(context.Context, time.Duration) error
 
 	// Prometheus can scrape at the same time from two servers, so two goroutines can
 	// use the client at once. The mutex protects the token fields.
@@ -53,6 +60,7 @@ func NewClient(baseURL string, apiKey string, timeout time.Duration) *Client {
 		},
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
+		sleepFn: sleepWithContext,
 	}
 }
 
@@ -66,58 +74,74 @@ func (client *Client) getToken(ctx context.Context) (string, error) {
 		return client.token, nil
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.baseURL+"/token", nil)
-	if err != nil {
-		return "", fmt.Errorf("create token request: %w", err)
+	retriedRateLimit := false
+	for {
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, client.baseURL+"/token", nil)
+		if err != nil {
+			return "", fmt.Errorf("create token request: %w", err)
+		}
+
+		request.Header.Set("accept", "application/json")
+		request.Header.Set("x-api-key", client.apiKey)
+
+		response, err := client.httpClient.Do(request)
+		if err != nil {
+			return "", fmt.Errorf("send token request: %w", err)
+		}
+
+		if response.StatusCode == http.StatusTooManyRequests && !retriedRateLimit {
+			wait := parseRetryAfter(response.Header.Get("Retry-After"))
+			drainAndClose(response.Body)
+			retriedRateLimit = true
+
+			if err := client.sleep(ctx, wait); err != nil {
+				return "", fmt.Errorf("token request rate limited (HTTP 429): %w", err)
+			}
+			continue
+		}
+
+		if response.StatusCode != http.StatusOK {
+			errBody := readErrorBody(response)
+			drainAndClose(response.Body)
+			return "", fmt.Errorf("token request returned HTTP status %s: %s", response.Status, errBody)
+		}
+
+		var tokenData tokenResponse
+		err = json.NewDecoder(response.Body).Decode(&tokenData)
+		drainAndClose(response.Body)
+		if err != nil {
+			return "", fmt.Errorf("decode token response: %w", err)
+		}
+
+		if tokenData.Token == "" {
+			return "", fmt.Errorf("token response did not contain a token")
+		}
+
+		client.token = tokenData.Token
+		client.tokenExpiry = time.Now().Add(tokenLifetime)
+
+		return client.token, nil
 	}
-
-	request.Header.Set("accept", "application/json")
-	request.Header.Set("x-api-key", client.apiKey)
-
-	response, err := client.httpClient.Do(request)
-	if err != nil {
-		return "", fmt.Errorf("send token request: %w", err)
-	}
-
-	defer response.Body.Close()
-
-	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf(
-			"token request returned HTTP status %s: %s",
-			response.Status,
-			readErrorBody(response),
-		)
-	}
-
-	var tokenData tokenResponse
-
-	err = json.NewDecoder(response.Body).Decode(&tokenData)
-	if err != nil {
-		return "", fmt.Errorf("decode token response: %w", err)
-	}
-
-	if tokenData.Token == "" {
-		return "", fmt.Errorf("token response did not contain a token")
-	}
-
-	client.token = tokenData.Token
-	client.tokenExpiry = time.Now().Add(tokenLifetime)
-
-	return client.token, nil
 }
 
-// forgetToken removes the saved token, so the next call gets a new one.
-func (client *Client) forgetToken() {
+// forgetToken removes the saved token only if it still matches failedToken, so concurrent
+// 401 responses cannot clear a fresh token that another goroutine just fetched.
+func (client *Client) forgetToken(failedToken string) {
 	client.tokenMutex.Lock()
 	defer client.tokenMutex.Unlock()
 
-	client.token = ""
+	if client.token == failedToken {
+		client.token = ""
+	}
 }
 
 // getJSON sends a GET request with the API token and decodes the JSON response into result.
-// If Verkada says the token is not valid (HTTP 401), it gets a new token and tries once more.
+// It retries once on HTTP 401 (refreshes token) and once on HTTP 429 (honors Retry-After).
 func (client *Client) getJSON(ctx context.Context, requestURL string, result any) error {
-	for attempt := 1; attempt <= 2; attempt++ {
+	retriedAuth := false
+	retriedRateLimit := false
+
+	for {
 		token, err := client.getToken(ctx)
 		if err != nil {
 			return err
@@ -136,22 +160,33 @@ func (client *Client) getJSON(ctx context.Context, requestURL string, result any
 			return fmt.Errorf("send request: %w", err)
 		}
 
-		if response.StatusCode == http.StatusUnauthorized && attempt == 1 {
-			response.Body.Close()
-			client.forgetToken()
+		if response.StatusCode == http.StatusUnauthorized && !retriedAuth {
+			drainAndClose(response.Body)
+			client.forgetToken(token)
+			retriedAuth = true
+			continue
+		}
 
+		if response.StatusCode == http.StatusTooManyRequests && !retriedRateLimit {
+			wait := parseRetryAfter(response.Header.Get("Retry-After"))
+			drainAndClose(response.Body)
+			retriedRateLimit = true
+
+			if err := client.sleep(ctx, wait); err != nil {
+				return fmt.Errorf("verkada API rate limited (HTTP 429): %w", err)
+			}
 			continue
 		}
 
 		if response.StatusCode != http.StatusOK {
 			errorBody := readErrorBody(response)
-			response.Body.Close()
+			drainAndClose(response.Body)
 
 			return fmt.Errorf("verkada API returned HTTP status %s: %s", response.Status, errorBody)
 		}
 
 		err = json.NewDecoder(response.Body).Decode(result)
-		response.Body.Close()
+		drainAndClose(response.Body)
 
 		if err != nil {
 			return fmt.Errorf("decode response: %w", err)
@@ -159,8 +194,58 @@ func (client *Client) getJSON(ctx context.Context, requestURL string, result any
 
 		return nil
 	}
+}
 
-	return fmt.Errorf("verkada API rejected a new token (HTTP 401)")
+func (client *Client) sleep(ctx context.Context, d time.Duration) error {
+	if client.sleepFn != nil {
+		return client.sleepFn(ctx, d)
+	}
+	return sleepWithContext(ctx, d)
+}
+
+func parseRetryAfter(header string) time.Duration {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return defaultRateLimitWait
+	}
+
+	if secs, err := strconv.Atoi(header); err == nil && secs > 0 {
+		wait := time.Duration(secs) * time.Second
+		if wait > maxRateLimitWait {
+			return maxRateLimitWait
+		}
+		return wait
+	}
+
+	if ts, err := http.ParseTime(header); err == nil {
+		wait := time.Until(ts)
+		if wait <= 0 {
+			return defaultRateLimitWait
+		}
+		if wait > maxRateLimitWait {
+			return maxRateLimitWait
+		}
+		return wait
+	}
+
+	return defaultRateLimitWait
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
 }
 
 // readErrorBody returns the start of an error response. Verkada puts the reason for

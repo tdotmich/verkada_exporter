@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -14,6 +15,8 @@ type fakeVerkada struct {
 	t               *testing.T
 	tokenCalls      int
 	expireFirstCall bool
+	rateLimitOnce   bool
+	camCalls        atomic.Int32
 }
 
 func (fake *fakeVerkada) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
@@ -38,13 +41,19 @@ func (fake *fakeVerkada) ServeHTTP(writer http.ResponseWriter, request *http.Req
 			return
 		}
 
-		// Page 1 points to page 2. Page 2 is the last page.
-		if request.URL.Query().Get("page_token") == "" {
-			fmt.Fprint(writer, `{"cameras":[{"camera_id":"cam-1","name":"Front Door","status":"Live"}],"next_page_token":"page-2"}`)
+		if fake.rateLimitOnce && fake.camCalls.Add(1) == 1 {
+			writer.Header().Set("Retry-After", "1")
+			http.Error(writer, `{"message":"Rate limited"}`, http.StatusTooManyRequests)
 			return
 		}
 
-		fmt.Fprint(writer, `{"cameras":[{"camera_id":"cam-2","name":"Car Park","status":"Offline"}],"next_page_token":""}`)
+		// Page 1 points to page 2. Page 2 is the last page.
+		if request.URL.Query().Get("page_token") == "" {
+			fmt.Fprint(writer, `{"cameras":[{"camera_id":"cam-1","name":"Front Door","status":"Live","last_online":"2026-09-22T15:04:11Z","device_retention":"30"}],"next_page_token":"page-2"}`)
+			return
+		}
+
+		fmt.Fprint(writer, `{"cameras":[{"camera_id":"cam-2","name":"Car Park","status":"Offline","device_retention":7}],"next_page_token":""}`)
 
 	default:
 		http.NotFound(writer, request)
@@ -69,6 +78,14 @@ func TestListCamerasReadsAllPages(t *testing.T) {
 
 	if !cameras[0].IsOnline() || cameras[1].IsOnline() {
 		t.Errorf("expected cam-1 online and cam-2 offline, got %+v", cameras)
+	}
+
+	if ts, ok := cameras[0].LastOnline(); !ok || ts <= 0 {
+		t.Errorf("expected ISO 8601 last_online to parse, got %v (ok=%t)", ts, ok)
+	}
+
+	if devRet, ok := cameras[0].DeviceRetentionDays(); !ok || devRet != 30 {
+		t.Errorf("expected string device_retention=30 to parse, got %v (ok=%t)", devRet, ok)
 	}
 }
 
@@ -105,6 +122,30 @@ func TestExpiredTokenIsReplaced(t *testing.T) {
 
 	if fake.tokenCalls != 2 {
 		t.Errorf("expected a second token request after HTTP 401, got %d token requests", fake.tokenCalls)
+	}
+}
+
+func TestRateLimitRetriesOnce(t *testing.T) {
+	fake := &fakeVerkada{t: t, rateLimitOnce: true}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+
+	var slept time.Duration
+	client := NewClient(server.URL, "test-api-key", 5*time.Second)
+	client.sleepFn = func(ctx context.Context, d time.Duration) error {
+		slept = d
+		return nil
+	}
+
+	cameras, err := client.ListCameras(context.Background())
+	if err != nil {
+		t.Fatalf("expected 429 retry to succeed, got %v", err)
+	}
+	if len(cameras) != 2 {
+		t.Fatalf("expected 2 cameras after retry, got %d", len(cameras))
+	}
+	if slept != time.Second {
+		t.Errorf("expected Retry-After sleep of 1s, got %s", slept)
 	}
 }
 
