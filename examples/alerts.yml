@@ -11,7 +11,13 @@ groups:
         expr: verkada_up == 0
         for: 5m
         annotations:
-          summary: The exporter cannot get data from the Verkada API.
+          summary: One or more Verkada API collectors are failing.
+
+      - alert: VerkadaCollectorFailing
+        expr: verkada_collector_up == 0
+        for: 5m
+        annotations:
+          summary: "Verkada {{ $labels.collector }} collector is failing."
 
       - alert: VerkadaCameraOffline
         expr: verkada_camera_online == 0
@@ -31,6 +37,12 @@ groups:
         annotations:
           summary: "Viewing station {{ $labels.name }} is offline."
 
+      - alert: VerkadaSensorOffline
+        expr: verkada_sensor_online == 0
+        for: 10m
+        annotations:
+          summary: "Environmental sensor {{ $labels.name }} at {{ $labels.site }} is offline."
+
       - alert: VerkadaSensorNotReporting
         expr: verkada_sensor_reporting == 0
         for: 15m
@@ -43,3 +55,16 @@ groups:
         for: 10m
         annotations:
           summary: "Sensor {{ $labels.name }} temperature is {{ $value }}."
+
+      # Access Control security event alert (requires -verkada.events).
+      # Includes the `unless ... offset 5m` clause so the very first forced-open event for a site
+      # after exporter restart fires immediately (increase() alone treats 0->1 creation as 0).
+      - alert: VerkadaDoorForcedOpen
+        expr: >
+          increase(verkada_events_total{product="access_control",event_type="door_forced_open"}[5m]) > 0
+          or
+          (verkada_events_total{product="access_control",event_type="door_forced_open"} > 0
+            unless verkada_events_total{product="access_control",event_type="door_forced_open"} offset 5m)
+        for: 0m
+        annotations:
+          summary: "Door forced open event detected at site {{ $labels.site }}."

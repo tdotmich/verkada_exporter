@@ -1,15 +1,24 @@
-# OpenTelemetry Collector config. The Prometheus receiver scrapes the exporter,
-# and the OTLP exporter sends the metrics to your backend.
-# The Prometheus receiver is in the "otelcol-contrib" distribution.
+# OpenTelemetry Collector config supporting BOTH:
+#   1. Native OTLP/HTTP push from verkada_exporter:
+#      verkada_exporter -verkada.events -otlp.endpoint=http://otel-collector:4318 -otlp.metrics-interval=60s
+#      for metrics (/v1/metrics) and unified Verkada V2 event logs (/v1/logs).
+#   2. Optional Prometheus scraping of /metrics (omit -otlp.metrics-interval for logs-only OTLP).
 receivers:
-  prometheus:
-    config:
-      scrape_configs:
-        - job_name: verkada
-          scrape_interval: 60s
-          scrape_timeout: 30s
-          static_configs:
-            - targets: ["localhost:10061"]
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+  # Optional: pull metrics via Prometheus receiver instead of OTLP metrics push
+  # (if enabled, run verkada_exporter with -otlp.metrics-interval=0 for logs-only OTLP).
+  # prometheus:
+  #   config:
+  #     scrape_configs:
+  #       - job_name: verkada
+  #         scrape_interval: 60s
+  #         scrape_timeout: 30s
+  #         static_configs:
+  #           - targets: ["verkada-exporter:10061"]
 
 processors:
   batch: {}
@@ -23,6 +32,10 @@ exporters:
 service:
   pipelines:
     metrics:
-      receivers: [prometheus]
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp]
+    logs:
+      receivers: [otlp]
       processors: [batch]
       exporters: [otlphttp]

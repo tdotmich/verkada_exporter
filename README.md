@@ -2,39 +2,35 @@
 
 [![CI](https://github.com/tdotmich/verkada_exporter/actions/workflows/ci.yml/badge.svg)](https://github.com/tdotmich/verkada_exporter/actions/workflows/ci.yml)
 
-A Prometheus exporter for [Verkada](https://www.verkada.com). It shows on a `/metrics`
-endpoint, so Prometheus, Grafana or an OpenTelemetry Collector can use it:
+A Prometheus & native OpenTelemetry (OTLP/HTTP) exporter for [Verkada](https://www.verkada.com).
+It exports metrics on `/metrics` and can also push **OTLP Metrics and Event Logs** directly to
+an OpenTelemetry Collector or OTLP backend:
 
-- **Cameras:** online or offline, last online time, retention, firmware.
-- **Environmental sensors** (SV11, SV23, SV25): temperature, humidity, CO₂, PM2.5,
-  vape index, noise and the other readings Verkada gives.
-- **Viewing stations:** online or offline, last seen time.
+- **Cameras:** online/offline, status, last online time, device & cloud retention, firmware, people/vehicle history flags.
+- **Camera Analytics** *(opt-in, experimental)*: latest detected people and vehicle counts (`GET /cameras/v1/analytics/object_counts`).
+- **Environmental Sensors** (SV11, SV21, SV23, SV25): explicit `-verkada.sensor-ids` (V1) plus auto-discovery *(opt-in, experimental)* via Verkada V2 (`GET /v2/environment/sensors`) with online status, info, and sensor readings.
+- **Viewing Stations** (opt-in): online/offline, last seen time, app version.
+- **Unified V2 Events** *(opt-in, experimental, `GET /v2/events`)*: **Access Control** (`door_offline`, `door_forced_open`, `door_held_open`, `door_tamper`, `door_tailgating`, `door_granted`/`door_rejected`), **Camera**, and **Sensor** event counters—plus structured **OTLP Logs** (`/v1/logs`) when an OTLP endpoint is configured.
 
-Verkada does not supply a Prometheus exporter. This project fills that gap.
+> **Note:** The opt-in V2 sensor discovery (`-verkada.sensors`), unified events (`-verkada.events`), and camera object counts (`-verkada.camera-analytics`) are implemented from Verkada API documentation and fake-server tests, and have not yet been smoke-tested against a live Verkada organization.
+
+Verkada does not supply a Prometheus or OpenTelemetry exporter. This project fills that gap.
 
 > This is a community project. It is not made, supported or endorsed by Verkada.
 
 ## How it works
 
-Each time Prometheus scrapes `/metrics`, the exporter calls the
-[Verkada API](https://apidocs.verkada.com) and returns fresh metrics. A device removed
-from Verkada disappears at the next scrape.
-
-The exporter swaps your API key for a short-lived API token and reuses the token for
-25 minutes. The API key goes only to the token endpoint.
+- **Metrics (`/metrics` and optional OTLP push):** Subsystems run concurrently using a bounded worker pool (`-verkada.concurrency`), singleflight deduplication, and an optional short-TTL scrape cache (`-verkada.cache-ttl`) to protect against HA Prometheus scrape doubling and Verkada's 300 req/min rate limit.
+- **Unified Events (`-verkada.events`):** A background poller queries `GET /v2/events` with watermark + deduplication, enriches `device_id` to device/site names (including Access Control doors via `GET /access/v1/doors`), increments `verkada_events_total`, and forwards structured OTLP logs when `-otlp.endpoint` / `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+- **Authentication:** Swaps your API key at `POST /token` for a 30-minute token (cached 25 minutes), retries on 401 and HTTP 429 (`Retry-After`), and never sends the API key to other endpoints or across redirects.
 
 More detail: [docs/how-it-works.md](docs/how-it-works.md).
 
 ## What you need
 
-1. A Verkada organization, and a Command user who can create API keys.
-2. An API key with **read-only** access to **Cameras**, and to sensors and viewing
-   stations if you export them. Give the key no other access.
-   See the [Verkada API docs](https://apidocs.verkada.com).
-3. For environmental sensors: the ID of each sensor. Verkada has no API that lists
-   sensors, so you give the IDs to the exporter. The ID is shown on the sensor's page
-   in Verkada Command.
-4. Your region's API URL:
+1. A Verkada organization and a Command user who can create API keys.
+2. A **read-only** API key scoped to **Cameras**, plus the scopes for any optional collectors you enable (Viewing Stations, Environmental Sensors, Access Control / Events).
+3. Your region's API URL:
 
    | Region | `-verkada.api-url` |
    |---|---|
@@ -61,166 +57,138 @@ go install github.com/tdotmich/verkada_exporter/cmd/verkada_exporter@latest
 
 ## Run
 
-Set the API key as an environment variable. Do not put it on the command line:
+Set the API key as an environment variable (never pass it on the command line):
 
 ```bash
 export VERKADA_API_KEY=...
 ```
 
+**Prometheus pull mode (cameras + V2 sensors + viewing stations + events):**
+
 ```bash
-verkada_exporter -verkada.api-url https://api.verkada.com
+verkada_exporter \
+  -verkada.api-url https://api.verkada.com \
+  -verkada.viewing-stations \
+  -verkada.sensors \
+  -verkada.camera-analytics \
+  -verkada.events
 ```
 
-With viewing stations and two sensors:
+**Native OpenTelemetry OTLP push mode (Metrics + Event Logs directly to OTel Collector):**
 
 ```bash
-verkada_exporter -verkada.viewing-stations -verkada.sensor-ids "SENSOR_ID_1,SENSOR_ID_2"
+# Optional auth headers & resource attributes:
+# export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20..."
+# export OTEL_RESOURCE_ATTRIBUTES="deployment.environment=production"
+
+verkada_exporter \
+  -verkada.sensors \
+  -verkada.viewing-stations \
+  -verkada.events \
+  -otlp.endpoint http://localhost:4318 \
+  -otlp.metrics-interval 60s
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `-verkada.api-url` | `https://api.verkada.com` | Verkada API URL for your region. |
-| `-verkada.timeout` | `20s` | Time limit for the Verkada API calls in one scrape. |
+| `-verkada.timeout` | `20s` | Time limit for Verkada API calls in one scrape or event poll. |
+| `-verkada.concurrency` | `5` | Maximum concurrent Verkada API requests per scrape. |
+| `-verkada.cache-ttl` | `15s` | Scrape snapshot cache duration (`0` disables caching). |
 | `-verkada.viewing-stations` | off | Also export viewing station status. |
-| `-verkada.sensor-ids` | (none) | Comma-separated environmental sensor IDs to export. |
+| `-verkada.sensors` | off | Auto-discover environmental sensors via Verkada V2 (`GET /v2/environment/sensors`). |
+| `-verkada.sensor-ids` | (none) | Comma-separated sensor IDs (for V1-only API keys or explicit subsets). |
+| `-verkada.camera-analytics` | off | Export camera people/vehicle object counts. |
+| `-verkada.analytics-camera-ids` | (none) | Optional comma-separated camera IDs for analytics (defaults to live cameras with people/vehicle history enabled). |
+| `-verkada.events` | off | Poll unified Verkada V2 events (`GET /v2/events`) for Access Control, Camera, and Sensor event counters & OTLP logs. |
+| `-verkada.events-products` | `camera,access_control,sensor` | Comma-separated `product_types` for `/v2/events`. |
+| `-verkada.events-interval` | `60s` | Poll interval for `/v2/events`. |
+| `-otlp.endpoint` | (none) | Explicit opt-in OTLP/HTTP base endpoint (for example `http://localhost:4318`) for `/v1/logs` and optional `/v1/metrics`. |
+| `-otlp.metrics-interval` | `0` | Optional push interval for OTLP `/v1/metrics` (Gauges & Counters; `0` keeps `/metrics` pull and logs-only OTLP). |
 | `-web.listen-address` | `:10061` | Address for `/metrics`. |
 | `-web.config.file` | (none) | Turns on TLS and basic auth. See [examples/web-config.yml](examples/web-config.yml). |
 | `-version` | | Prints the version. |
 
 ## Metrics
 
+**Exporter & Subsystem Health:**
+
 | Metric | Type | Description |
 |---|---|---|
-| `verkada_up` | gauge | 1 when all the Verkada API calls in the last scrape worked, 0 when one or more failed. |
-| `verkada_scrape_duration_seconds` | gauge | Time to get the data from Verkada. |
-| `verkada_camera_online` | gauge | 1 when the camera status is Live, 0 when not. |
-| `verkada_camera_last_online_timestamp_seconds` | gauge | Unix time when the camera was last online. |
-| `verkada_camera_device_retention_days` | gauge | Days of video kept on the camera. |
-| `verkada_camera_cloud_retention_days` | gauge | Days of video kept in the cloud. Not shown for a camera with no cloud backup. |
-| `verkada_camera_people_history_enabled` | gauge | 1 when people history is on. |
-| `verkada_camera_vehicle_history_enabled` | gauge | 1 when vehicle history is on. |
+| `verkada_up` | gauge | 1 when all enabled collectors in the last scrape worked, 0 when one or more failed. |
+| `verkada_scrape_duration_seconds` | gauge | Total scrape duration. |
+| `verkada_collector_up{collector}` | gauge | Per-subsystem health (`cameras`, `viewing_stations`, `sensors`, `analytics`). |
+| `verkada_collector_duration_seconds{collector}` | gauge | Per-subsystem duration. |
+
+**Cameras** (labels: `camera_id`, `name`, `site`):
+
+| Metric | Type | Description |
+|---|---|---|
+| `verkada_camera_online` | gauge | 1 when status is `Live`, 0 otherwise. |
+| `verkada_camera_last_online_timestamp_seconds` | gauge | Unix time when last online. |
+| `verkada_camera_device_retention_days` | gauge | Local retention in days. |
+| `verkada_camera_cloud_retention_days` | gauge | Cloud retention in days (omitted if no cloud backup). |
+| `verkada_camera_people_history_enabled` | gauge | 1 when people history is enabled. |
+| `verkada_camera_vehicle_history_enabled` | gauge | 1 when vehicle history is enabled. |
 | `verkada_camera_info` | gauge | Always 1. Extra labels: `model`, `serial`, `firmware`. |
+| `verkada_camera_detected_people` | gauge | Newest detected people count (with `-verkada.camera-analytics`). |
+| `verkada_camera_detected_vehicles` | gauge | Newest detected vehicle count (with `-verkada.camera-analytics`). |
+| `verkada_camera_analytics_last_timestamp_seconds` | gauge | Unix time of newest analytics sample. |
 
-Every camera metric has the labels `camera_id`, `name` and `site`.
-
-**Viewing stations** (with `-verkada.viewing-stations`):
+**Viewing Stations** (`-verkada.viewing-stations`; labels: `device_id`, `name`, `site_id`):
 
 | Metric | Type | Description |
 |---|---|---|
-| `verkada_viewing_station_online` | gauge | 1 when the status is online, 0 when not. |
-| `verkada_viewing_station_last_seen_timestamp_seconds` | gauge | Unix time when it was last online. |
+| `verkada_viewing_station_online` | gauge | 1 when status is `online`, 0 otherwise. |
+| `verkada_viewing_station_last_seen_timestamp_seconds` | gauge | Unix time when last seen. |
 | `verkada_viewing_station_info` | gauge | Always 1. Extra labels: `serial`, `app_version`. |
 
-Labels: `device_id`, `name`, `site_id`. (The viewing station API gives a site ID, not a site name.)
-
-**Environmental sensors** (with `-verkada.sensor-ids`):
+**Environmental Sensors** (`-verkada.sensors` or `-verkada.sensor-ids`; labels: `sensor_id`, `name`, `site`):
 
 | Metric | Type | Description |
 |---|---|---|
-| `verkada_sensor_reading` | gauge | Newest reading. The `reading` label says what it measures. |
-| `verkada_sensor_reporting` | gauge | 1 when the sensor sent a reading in the last 10 minutes, 0 when not. |
-| `verkada_sensor_last_reading_timestamp_seconds` | gauge | Unix time of the newest reading. |
+| `verkada_sensor_info` | gauge | Always 1. Extra labels: `model`, `serial` (from V2 auto-discovery). |
+| `verkada_sensor_online` | gauge | 1 when V2 API reports online, 0 when offline. |
+| `verkada_sensor_reading{..., reading}` | gauge | Newest sensor reading (`temperature`, `humidity`, `carbon_dioxide`, `pm_2_5`, `vape_index`, etc.). |
+| `verkada_sensor_reporting` | gauge | 1 when sensor reported a reading in the last 10 minutes. |
+| `verkada_sensor_last_reading_timestamp_seconds` | gauge | Unix time of newest reading. |
 
-Labels: `sensor_id`, `name`, `site`. The `reading` label is one of: `temperature`,
-`humidity`, `heat_index`, `carbon_dioxide`, `carbon_monoxide`, `formaldehyde`,
-`pm_1_0_0`, `pm_2_5`, `pm_4_0`, `tvoc`, `tvoc_index`, `usa_air_quality_index`,
-`vape_index`, `noise_level`, `barometric_pressure`, `ambient_light`, `motion`, `tamper`.
-A sensor only has the readings its model supports.
+**Unified Events & OTLP** (`-verkada.events` / `-otlp.endpoint`):
 
-Values are in the units Verkada uses. The Verkada API docs do not state the units,
-so check them against Verkada Command before you set alert levels.
+| Metric | Type | Description |
+|---|---|---|
+| `verkada_events_total{product, event_type, site}` | counter | Unified Verkada V2 events observed (Access Control, Camera, Sensor). |
+| `verkada_events_poll_up` | gauge | 1 when the last `/v2/events` poll succeeded. |
+| `verkada_events_last_poll_timestamp_seconds` | gauge | Unix time of the last successful event poll. |
+| `verkada_otlp_exported_logs_total` | counter | Event log records pushed via OTLP `/v1/logs`. |
+| `verkada_otlp_log_export_errors_total` | counter | Failed OTLP log export batches. |
+| `verkada_otlp_metrics_pushes_total` | counter | Successful OTLP `/v1/metrics` push batches. |
+| `verkada_otlp_metrics_push_errors_total` | counter | Failed OTLP metrics push batches. |
 
-## Use with Prometheus
+## Use with OpenTelemetry & Prometheus
 
-Add a scrape job. Each scrape calls the Verkada API, and Verkada allows 300 requests
-per minute for each organization. One scrape uses one request for each 200 cameras,
-one for the viewing stations, and one for each sensor. Scrape once a minute or less often:
-
-```yaml
-scrape_configs:
-  - job_name: verkada
-    scrape_interval: 60s
-    scrape_timeout: 30s
-    static_configs:
-      - targets: ["exporter-host:10061"]
-```
-
-Example alerts (camera offline, sensor not reporting, high temperature, API failing) are in
-[examples/alerts.yml](examples/alerts.yml). To try the exporter and Prometheus together,
-use [examples/docker-compose.yml](examples/docker-compose.yml).
-
-Useful queries:
-
-```promql
-# Offline cameras for each site
-count by (site) (verkada_camera_online == 0)
-
-# Cameras that have been offline for more than 1 hour
-time() - verkada_camera_last_online_timestamp_seconds > 3600
-
-# Temperature for each sensor
-verkada_sensor_reading{reading="temperature"}
-```
-
-## Use with OpenTelemetry
-
-Use the [Prometheus receiver](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/receiver/prometheusreceiver)
-in the OpenTelemetry Collector. It is in the `otelcol-contrib` distribution. The receiver
-scrapes the exporter, and any metrics exporter (for example OTLP) sends the data on:
-
-```yaml
-receivers:
-  prometheus:
-    config:
-      scrape_configs:
-        - job_name: verkada
-          scrape_interval: 60s
-          scrape_timeout: 30s
-          static_configs:
-            - targets: ["exporter-host:10061"]
-
-exporters:
-  otlphttp:
-    endpoint: https://otlp.example.com
-
-service:
-  pipelines:
-    metrics:
-      receivers: [prometheus]
-      exporters: [otlphttp]
-```
-
-Full example: [examples/otel-collector.yaml](examples/otel-collector.yaml).
+- [examples/otel-collector.yaml](examples/otel-collector.yaml) — receive native OTLP metrics + logs (or scrape `/metrics`)
+- [examples/prometheus.yml](examples/prometheus.yml)
+- [examples/alerts.yml](examples/alerts.yml)
+- [examples/docker-compose.yml](examples/docker-compose.yml)
 
 ## Security
 
-- The API key comes only from an environment variable. It goes only to `POST /token`,
-  and the exporter never logs it or the token.
-- The exporter does not follow redirects, so a redirect cannot send the key to another host.
-- Device IP addresses and map locations are not exported.
-- `/metrics` contains device names, sites, serial numbers and sensor readings. Use `-web.config.file`
-  for TLS and basic auth, or keep the port on a private network.
+- `VERKADA_API_KEY` comes only from an environment variable, is sent only to `POST /token`, and is never logged.
+- Both the Verkada client and OTLP client refuse HTTP redirects so credentials/headers cannot leak across hosts.
+- Device IP addresses, map locations, and personal event details (badge/user identities) are never exported.
+- Use `-web.config.file` for TLS and basic auth on `/metrics`, or keep port `10061` on a private network.
 - The Docker image is distroless and runs as a non-root user.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-## Limits
-
-- Doors (Access Control) and Classic alarm devices are not exported. Their API
-  endpoints return only names and types, with no status, so there is nothing to monitor.
-- Environmental sensors must be listed by ID, because Verkada has no API to list them.
-- With two Prometheus servers (high availability), each one scrapes, so the API calls double.
-
 ## Development
 
 ```bash
-go test ./...
+go test -race ./...
 ```
 
-The tests use a fake Verkada API. They do not need a Verkada account.
-
-Issues and pull requests are welcome. This project is maintained on a best-effort basis.
-If you need a change quickly, fork it. The license allows this.
+The tests use fake Verkada and OTLP servers. They do not need a Verkada account.
 
 ## License
 
