@@ -49,7 +49,7 @@ More detail: [docs/how-it-works.md](docs/how-it-works.md).
 docker run -d -p 10061:10061 -e VERKADA_API_KEY ghcr.io/tdotmich/verkada_exporter:latest
 ```
 
-**From source** (Go 1.27.3 or later).
+**From source** (Go 1.27.4 or later).
 
 ```bash
 go install github.com/tdotmich/verkada_exporter/cmd/verkada_exporter@latest
